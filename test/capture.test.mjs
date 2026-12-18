@@ -53,7 +53,9 @@ test('native and older buffers export at their original clock, including a one-s
   assert.equal(clips.length, 2)
   for (const [index, clip] of clips.entries()) {
     assert.ok(clip.endsWith(`-screen${index}.mp4`))
-    assert.equal(Number(probe(clip).nb_read_frames), 7)
+    const stream = probe(clip)
+    assert.equal(stream.r_frame_rate, '7/1')
+    assert.equal(Number(stream.nb_read_frames), 7)
   }
   const clip = trail('clip', '--last', '11', '--screen', '0')
   assert.equal(Number(probe(clip).nb_read_frames), 77)
@@ -68,6 +70,7 @@ test('native and older buffers export at their original clock, including a one-s
 test('Windows chooses Graphics Capture, then DXGI, and records both outputs independently', (t) => {
   const { home } = fixture(t)
   assert.equal(windowsBackend(' ... ddagrab\n ... gfxcapture '), 'gfxcapture')
+  assert.equal(windowsBackend(' ... ddagrab\n ... gfxcapture ', true), 'ddagrab')
   assert.equal(windowsBackend(' ... ddagrab '), 'ddagrab')
   assert.throws(() => windowsBackend(' ... buffer '), /gfxcapture/)
   for (const backend of ['gfxcapture', 'ddagrab']) {

@@ -372,9 +372,12 @@ function makeClip(seconds, out, screen) {
   const joined = path.join(HOME, `joined-${process.pid}.mp4`)
   let failure
   try {
-    // Raw access units have no timestamps. Restore the recorder's fixed
-    // clock before seeking; leave older MPEG-TS timestamps intact.
-    const timing = segs[0].file.endsWith('.h264') ? ['-bsf:v', `setts=ts=N:duration=1:time_base=1/${cfg.fps}`] : []
+    // Give each raw frame one tick in both setts and the MP4 track. Keep
+    // the movie clock divisible by the frame rate for frame-accurate seeks.
+    const timing = segs[0].file.endsWith('.h264') ? [
+      '-bsf:v', `setts=ts=N:duration=1:time_base=1/${cfg.fps}`,
+      '-video_track_timescale', String(cfg.fps), '-movie_timescale', String(cfg.fps * 1000),
+    ] : []
     let result = spawnSync('ffmpeg', ['-hide_banner', '-loglevel', 'error', '-y', '-f', 'concat', '-i', list, '-c', 'copy', ...timing, joined], { encoding: 'utf8' })
     if (result.status !== 0) throw new Error(`could not read the recording\n${result.stderr}`)
     result = spawnSync('ffmpeg', ['-hide_banner', '-loglevel', 'error', '-y', '-sseof', `-${seconds}`, '-i', joined, '-c', 'copy', '-movflags', '+faststart', out], { encoding: 'utf8' })
