@@ -1,6 +1,6 @@
 {
   "name": "trail-recorder",
-  "version": "0.1.0",
+  "version": "0.2.0-dev.0",
   "description": "A local rolling screen recorder for debugging. Export recent video or frames from the command line.",
   "repository": {
     "type": "git",
@@ -10,7 +10,10 @@
   "bugs": "https://github.com/different-ai/trail/issues",
   "type": "module",
   "bin": { "trail": "trail.mjs" },
-  "files": ["trail.mjs", "README.md"],
+  "files": ["trail.mjs", "capture.mjs", "native/mac.swift", "native/linux.py", "README.md"],
+  "scripts": {
+    "check": "node --check trail.mjs && node --check capture.mjs && node --test"
+  },
   "engines": { "node": ">=18" },
   "license": "MIT"
 }

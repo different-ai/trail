@@ -1,0 +1,65 @@
+name: Capture checks
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    runs-on: windows-2025
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+      - name: Install FFmpeg with Windows capture filters
+        shell: pwsh
+        run: |
+          $zip = Join-Path $env:RUNNER_TEMP ffmpeg.zip
+          Invoke-WebRequest https://github.com/GyanD/codexffmpeg/releases/download/9.1/ffmpeg-9.1-essentials_build.zip -OutFile $zip
+          if ((Get-FileHash $zip).Hash -ne 'b9bbbb3acece000cbeec994f856649354e52c773807841e78908374b24d658fd') {
+            throw 'Unexpected FFmpeg download'
+          }
+          $out = Join-Path $env:RUNNER_TEMP ffmpeg
+          Expand-Archive $zip $out
+          (Get-ChildItem $out -Recurse -Filter ffmpeg.exe).DirectoryName >> $env:GITHUB_PATH
+      - name: Check Windows capture and exports
+        run: node scripts/windows-smoke.mjs
+      - name: Check synthetic clips and monitor routing
+        if: always()
+        run: npm run check
+
+  linux:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install X11, GStreamer and FFmpeg
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends xvfb xauth x11-xserver-utils ffmpeg \
+            python3-gi gir1.2-gstreamer-1.0 gstreamer1.0-plugins-base gstreamer1.0-plugins-good gstreamer1.0-plugins-ugly
+      - name: Record two virtual monitors and recover from an invalid display
+        run: |
+          export PATH="/usr/bin:$PATH"
+          xvfb-run -a -s '-screen 0 1280x480x24 -noreset' node scripts/x11-smoke.mjs
+      - run: npm run check
+
+  macos:
+    runs-on: macos-15
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build ScreenCaptureKit recorder for macOS 13+
+        run: xcrun swiftc -O -parse-as-library -target arm64-apple-macos13.0 native/mac.swift -o "$RUNNER_TEMP/capture"
