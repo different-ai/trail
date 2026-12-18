@@ -1,0 +1,16 @@
+{
+  "name": "trail-recorder",
+  "version": "0.1.0",
+  "description": "A local rolling screen recorder for debugging. Export recent video or frames from the command line.",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/different-ai/trail.git"
+  },
+  "homepage": "https://github.com/different-ai/trail#readme",
+  "bugs": "https://github.com/different-ai/trail/issues",
+  "type": "module",
+  "bin": { "trail": "trail.mjs" },
+  "files": ["trail.mjs", "README.md"],
+  "engines": { "node": ">=18" },
+  "license": "MIT"
+}
