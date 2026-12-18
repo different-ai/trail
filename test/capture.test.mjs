@@ -13,7 +13,7 @@ function fixture(t) {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), "trail's test-"))
   t.after(() => fs.rmSync(home, { recursive: true, force: true }))
   const trail = (...args) => execFileSync(process.execPath, [cli, ...args], {
-    env: { ...process.env, TRAIL_HOME: home }, encoding: 'utf8',
+    env: { ...process.env, TRAIL_HOME: home }, encoding: 'utf8', stdio: 'pipe',
   }).trim()
   return { home, trail }
 }
@@ -36,7 +36,8 @@ test('native and older buffers export at their original clock, including a one-s
     const dir = path.join(home, 'segments', `screen-${screen}`)
     fs.mkdirSync(dir, { recursive: true })
     execFileSync('ffmpeg', ['-v', 'error', '-f', 'lavfi', '-i', 'testsrc2=size=128x96:rate=7',
-      '-t', '13', '-c:v', 'libx264', '-preset', 'ultrafast', '-g', '14',
+      // End the native stream one frame into a second, like a live export.
+      '-frames:v', format === 'h264' ? '85' : '91', '-c:v', 'libx264', '-preset', 'ultrafast', '-g', '14',
       '-x264-params', 'repeat-headers=1:scenecut=0', '-f', 'segment',
       '-segment_time', '10', '-segment_format', format, path.join(dir, `seg-%04d.${ext}`)])
     // The last write wrapped around to the lowest slot number.
@@ -46,6 +47,8 @@ test('native and older buffers export at their original clock, including a one-s
     fs.utimesSync(old, time, time)
     fs.writeFileSync(path.join(dir, 'seg-0000.part'), 'incomplete')
   }
+  assert.throws(() => trail('clip', '--last', '1', '--screen', '-2'), /--screen needs/)
+  assert.throws(() => trail('frames', '--screen'), /--screen needs/)
   const clips = trail('clip', '--last', '1').split(/\r?\n/)
   assert.equal(clips.length, 2)
   for (const [index, clip] of clips.entries()) {

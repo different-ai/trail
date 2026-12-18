@@ -104,6 +104,12 @@ function validate(cfg) {
   cfg.width -= cfg.width % 2
 }
 
+function screenNumber(value) {
+  if (value === undefined || value === 'all') return 'all'
+  if (!/^\d+$/.test(value) || !Number.isSafeInteger(Number(value))) die('--screen needs a display number or all')
+  return Number(value)
+}
+
 // A replacement records into the other ring until every display delivers
 // data. The saved config selects both the footage and its playback clock.
 function segmentDir(cfg) {
@@ -154,12 +160,11 @@ function config() {
 
 function start(args) {
   if (runningPids()) return console.log('already recording. To change settings: trail stop, then trail start again')
-  if (args.screen === true) die('--screen needs a display number or all')
   const next = {
     minutes: num(args.minutes, DEFAULTS.minutes, 'minutes'),
     fps: num(args.fps, DEFAULTS.fps, 'fps'),
     width: num(args.width, DEFAULTS.width, 'width'),
-    screen: args.screen === undefined || args.screen === 'all' ? 'all' : Number(args.screen),
+    screen: screenNumber(args.screen),
     backend: args.backend ?? DEFAULTS.backend,
   }
   validate(next)
@@ -344,10 +349,10 @@ function stamp() {
 
 // Which screens a clip or frames command covers: all with footage, or --screen N.
 function pickScreens(args) {
+  const screen = screenNumber(args.screen)
   const recorded = recordedScreens(config())
   if (recorded.length === 0) die(runningPids() ? 'nothing buffered yet, wait a few seconds' : 'not recording. Run: trail start')
-  if (args.screen === undefined || args.screen === 'all') return recorded
-  const screen = Number(args.screen)
+  if (screen === 'all') return recorded
   if (!recorded.includes(screen)) die(`no footage from screen ${args.screen} (have: ${recorded.join(', ')})`)
   return [screen]
 }
@@ -369,7 +374,7 @@ function makeClip(seconds, out, screen) {
   try {
     // Raw access units have no timestamps. Restore the recorder's fixed
     // clock before seeking; leave older MPEG-TS timestamps intact.
-    const timing = segs[0].file.endsWith('.h264') ? ['-bsf:v', `setts=ts=N/(${cfg.fps}*TB):duration=1/(${cfg.fps}*TB)`] : []
+    const timing = segs[0].file.endsWith('.h264') ? ['-bsf:v', `setts=ts=N:duration=1:time_base=1/${cfg.fps}`] : []
     let result = spawnSync('ffmpeg', ['-hide_banner', '-loglevel', 'error', '-y', '-f', 'concat', '-i', list, '-c', 'copy', ...timing, joined], { encoding: 'utf8' })
     if (result.status !== 0) throw new Error(`could not read the recording\n${result.stderr}`)
     result = spawnSync('ffmpeg', ['-hide_banner', '-loglevel', 'error', '-y', '-sseof', `-${seconds}`, '-i', joined, '-c', 'copy', '-movflags', '+faststart', out], { encoding: 'utf8' })
