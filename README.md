@@ -8,7 +8,6 @@ look at the frames.
 
 > “Check Trail. And fix the bug I just saw”
 
-
 [![A clock runs backward as two mandarins jump out of a shopping basket](docs/rewind.webp)](https://github.com/different-ai/trail/releases/download/v0.1.0/trail-demo.mp4)
 
 [Watch the 24-second demo](https://github.com/different-ai/trail/releases/download/v0.1.0/trail-demo.mp4) · [Download v0.1.0](https://github.com/different-ai/trail/releases/tag/v0.1.0)
@@ -69,11 +68,12 @@ or code change.
 | `trail stop` | Stop a manually started recorder. |
 | `trail install` | Start now and at login using the last saved settings, or the defaults. |
 | `trail uninstall` | Stop the login service and remove automatic startup. |
-| `trail wipe` | Delete the buffer and default exports. Recording continues if still running. |
+| `trail wipe` | Delete the buffer and default exports. On Windows, stop recording first. |
 
 Stop before changing settings. If you used `trail install`, use
 `trail uninstall` to stop: the login service can restart a stopped process.
-Starting a new recording clears the previous buffer. Save clips you need first.
+A new recording replaces the previous buffer once every selected screen has
+delivered footage. A failed start keeps the previous settings and buffer.
 
 ## What gets recorded?
 
@@ -88,6 +88,12 @@ them. To clear local history, stop recording and run `trail wipe`. Files you
 saved elsewhere with `-o` are yours to remove separately.
 
 ## Capture backends
+
+| Platform | Tested | Coverage |
+| --- | --- | --- |
+| macOS | Yes | ScreenCaptureKit and VideoToolbox on Apple silicon, one display. |
+| Windows | Yes | GDI fallback on Windows Server 2025. Graphics Capture and DXGI still need a Direct3D desktop test. |
+| Linux | Yes | Two virtual X11 monitors. PipeWire tested with two streams and a simulated portal, not the desktop picker. |
 
 `trail start` defaults to `--backend auto`. Native capture records all displays
 at once, with separate `-screen0`, `-screen1`, … exports. Select one with
@@ -122,14 +128,27 @@ sudo apt install python3-gi gir1.2-gstreamer-1.0 gstreamer1.0-plugins-base \
   where available. Login startup requires a systemd user session.
   Compatibility capture (`x11grab`) records the whole desktop as one image.
 
-### Windows (experimental)
+### Windows
 
-Use a recent FFmpeg build with `gfxcapture` (Windows.Graphics.Capture) or
+Use an FFmpeg build with `gfxcapture` (Windows.Graphics.Capture) or
 `ddagrab` (DXGI Desktop Duplication). Trail uses PowerShell to count displays
 and FFmpeg to run the native capture filters and encode with `libx264`.
-DXGI may miss displays attached to a different GPU. Compatibility mode
-(`gdigrab`) captures the desktop as a single image. No login service is
-installed on Windows.
+For all-screen capture, Trail tries Graphics Capture, then DXGI, then GDI
+in auto mode. DXGI may miss displays attached to a different GPU or rotate
+portrait displays. GDI captures the desktop as one image and rejects single
+display requests. Windows requires `trail stop` before `trail wipe` and
+does not support automatic login capture.
+
+## Test Trail with your agent
+
+> Test Trail in a fresh temporary `TRAIL_HOME`. Check each display, export
+> a clip and frames, then stop the test recorder and remove its files.
+> If anything fails, report the OS, backend from `trail status`, steps to
+> reproduce, and expected vs. actual behavior. Open a PR with a regression
+> test if you have a fix. Keep recordings and private paths out of the report.
+
+[Report a bug](https://github.com/different-ai/trail/issues/new) ·
+[Open a pull request](https://github.com/different-ai/trail/compare)
 
 ## Development
 

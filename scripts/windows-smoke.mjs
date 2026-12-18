@@ -66,10 +66,18 @@ try {
   assert.equal(jpgs.length, 3)
   for (const file of jpgs) assert.equal(fs.readFileSync(file).readUInt16BE(0), 0xffd8)
   console.log(`${backend}: verified MP4 and ${jpgs.length} JPEGs`)
+  assert.throws(() => trail('wipe'), /trail stop before wiping/)
+  assert.ok(status().recording)
   console.log(trail('stop'))
   assert.equal(status().recording, false)
+  assert.throws(() => trail('start', '--backend', 'ffmpeg', '--screen', '0'), /entire desktop/)
+  assert.equal(status().screens.length, screens.length)
   console.log(trail('wipe'))
   assert.deepEqual(status().screens, [])
+  if (process.env.GITHUB_STEP_SUMMARY) {
+    const description = backend === 'gdigrab' ? 'GDI fallback (Direct3D capture not verified)' : backend
+    fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, `Windows: ${description}. Verified changing colors in MP4, JPEG extraction, stop and wipe.\n`)
+  }
 } catch (error) {
   if (error.stderr) console.error(error.stderr.slice(-800))
   throw error

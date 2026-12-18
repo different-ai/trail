@@ -93,6 +93,9 @@ export function ffmpegArgs(backend, cfg, screens, dir) {
 }
 
 function ffmpegPlan(backend, cfg, dir) {
+  if (cfg.screen !== 'all' && ['gdigrab', 'x11grab'].includes(backend)) {
+    throw new Error(`${backend} records the entire desktop. Use --backend native to select a display.`)
+  }
   const count = ffmpegDisplays(backend)
   const screens = screensFor(cfg.screen, count)
   return {
@@ -105,13 +108,13 @@ export function isWayland(env = process.env) {
   return env.XDG_SESSION_TYPE === 'wayland' || Boolean(env.WAYLAND_DISPLAY)
 }
 
-export function windowsBackend(filters) {
-  if (/\bgfxcapture\b/.test(filters)) return 'gfxcapture'
+export function windowsBackend(filters, skipGraphicsCapture = false) {
+  if (!skipGraphicsCapture && /\bgfxcapture\b/.test(filters)) return 'gfxcapture'
   if (/\bddagrab\b/.test(filters)) return 'ddagrab'
   throw new Error('Install FFmpeg with gfxcapture or ddagrab support')
 }
 
-export function capturePlan(cfg, home, dir) {
+export function capturePlan(cfg, home, dir, skipGraphicsCapture = false) {
   const args = [dir, cfg.fps, cfg.width, SEG_SECONDS, slots(cfg), cfg.screen].map(String)
   const legacy = cfg.backend === 'ffmpeg'
   const wayland = process.platform === 'linux' && isWayland()
@@ -129,7 +132,7 @@ export function capturePlan(cfg, home, dir) {
       }
       if (process.platform === 'win32') {
         const filters = probe('ffmpeg', ['-hide_banner', '-filters'])
-        return ffmpegPlan(windowsBackend(filters.stdout || ''), cfg, dir)
+        return ffmpegPlan(windowsBackend(filters.stdout || '', skipGraphicsCapture), cfg, dir)
       }
     } catch (error) {
       if (cfg.backend === 'native' || wayland || (cfg.screen !== 'all' && process.platform !== 'darwin')) throw error

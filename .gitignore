@@ -6,6 +6,7 @@ node_modules/
 *.log
 .trail/
 segments/
+segments-next/
 clips/
 frames/
 *.ts

@@ -9,7 +9,6 @@ import { createInterface } from 'node:readline'
 import { capturePlan, isWayland, SEG_SECONDS } from './capture.mjs'
 
 const HOME = path.resolve(process.env.TRAIL_HOME || path.join(os.homedir(), '.trail'))
-const SEG_DIR = path.join(HOME, 'segments')
 const PID_FILE = path.join(HOME, 'pid.json')
 const CONFIG_FILE = path.join(HOME, 'config.json')
 const LOG_FILE = path.join(HOME, 'capture.log')
@@ -105,13 +104,21 @@ function validate(cfg) {
   cfg.width -= cfg.width % 2
 }
 
-function screenDir(screen) {
-  return path.join(SEG_DIR, `screen-${screen}`)
+// A replacement records into the other ring until every display delivers
+// data. The saved config selects both the footage and its playback clock.
+function segmentDir(cfg) {
+  return path.join(HOME, cfg.alternate ? 'segments-next' : 'segments')
+}
+
+function writeJson(file, value) {
+  const tmp = `${file}.${process.pid}`
+  fs.writeFileSync(tmp, JSON.stringify(value, null, 2))
+  fs.renameSync(tmp, file)
 }
 
 // Segments are a ring, so order them by when they were last written.
 function freshSegments(config, screen) {
-  const dir = screenDir(screen)
+  const dir = path.join(segmentDir(config), `screen-${screen}`)
   if (!fs.existsSync(dir)) return []
   const oldest = Date.now() - (config.minutes * 60 + 2 * SEG_SECONDS) * 1000
   return fs
@@ -128,9 +135,10 @@ function freshSegments(config, screen) {
 
 // Screens that have footage right now, lowest number first.
 function recordedScreens(config) {
-  if (!fs.existsSync(SEG_DIR)) return []
+  const dir = segmentDir(config)
+  if (!fs.existsSync(dir)) return []
   return fs
-    .readdirSync(SEG_DIR)
+    .readdirSync(dir)
     .map((name) => /^screen-(\d+)$/.exec(name))
     .filter(Boolean)
     .map((match) => Number(match[1]))
@@ -161,10 +169,9 @@ function start(args) {
     if (next.backend === 'ffmpeg') die('Wayland requires portal capture. Use --backend native.')
     console.error('Select the displays to record in the system screen-sharing dialog.')
   }
-  fs.writeFileSync(CONFIG_FILE, JSON.stringify(next, null, 2))
   fs.writeFileSync(LOG_FILE, '')
   const log = fs.openSync(LOG_FILE, 'a')
-  const child = spawn(process.execPath, [SELF, 'run'], { detached: true, stdio: ['ignore', log, log], windowsHide: true })
+  const child = spawn(process.execPath, [SELF, 'run', JSON.stringify(next)], { detached: true, stdio: ['ignore', log, log], windowsHide: true })
   fs.closeSync(log)
   child.unref()
   confirmRecording(next, 'recording', child.pid)
@@ -181,8 +188,7 @@ function confirmRecording(cfg, message, expectedPid) {
   const poll = setInterval(() => {
     const state = runningPids()
     const wanted = state?.screens
-    if (wanted?.length && (!expectedPid || state.supervisor === expectedPid) && alive(state.recorder)
-        && wanted.every((screen) => freshSegments(cfg, screen).length)) {
+    if (wanted?.length && (!expectedPid || state.supervisor === expectedPid) && alive(state.recorder)) {
       clearInterval(poll)
       process.removeListener('SIGINT', cancel)
       if (cfg.backend === 'auto' && ['gdigrab', 'avfoundation', 'x11grab'].includes(state.backend)) {
@@ -201,40 +207,59 @@ function confirmRecording(cfg, message, expectedPid) {
 
 // A single recorder owns all displays. Helpers announce their selected
 // screens after permission is granted; exit 75 requests rediscovery.
-function run() {
-  const cfg = config()
+function run(cfg = config()) {
   validate(cfg)
   if (runningPids()) die('already recording')
   fs.mkdirSync(HOME, { recursive: true, mode: 0o700 })
   let child
   let timer
+  let startup
+  let pending
   const writeState = (state) => {
-    const tmp = `${PID_FILE}.${process.pid}`
-    fs.writeFileSync(tmp, JSON.stringify({ supervisor: process.pid, ...state }))
-    fs.renameSync(tmp, PID_FILE)
+    writeJson(PID_FILE, { supervisor: process.pid, ...state })
   }
   const shutdown = (code = 0) => {
     child?.kill('SIGKILL')
-    if (readJson(PID_FILE)?.supervisor === process.pid) fs.rmSync(PID_FILE, { force: true })
+    if (readJson(PID_FILE)?.supervisor === process.pid) {
+      if (pending) fs.rmSync(pending, { recursive: true, force: true })
+      fs.rmSync(PID_FILE, { force: true })
+    }
     process.exit(code)
   }
-  const launch = (backend = cfg.backend) => {
+  const launch = (backend = cfg.backend, skipGraphicsCapture = false) => {
     writeState({})
+    const saved = config()
+    const previous = segmentDir(saved)
+    cfg.alternate = !saved.alternate && fs.existsSync(previous)
+    const dir = segmentDir(cfg)
     let plan
     try {
-      plan = capturePlan({ ...cfg, backend }, HOME, SEG_DIR)
+      plan = capturePlan({ ...cfg, backend }, HOME, dir, skipGraphicsCapture)
     } catch (error) {
       console.error(error.message)
       return shutdown(1)
     }
-    fs.rmSync(SEG_DIR, { recursive: true, force: true })
-    fs.mkdirSync(SEG_DIR, { recursive: true, mode: 0o700 })
-    for (const screen of plan.screens || []) fs.mkdirSync(screenDir(screen), { recursive: true })
+    pending = dir
+    fs.rmSync(dir, { recursive: true, force: true })
+    fs.mkdirSync(dir, { recursive: true, mode: 0o700 })
+    for (const screen of plan.screens || []) fs.mkdirSync(path.join(dir, `screen-${screen}`), { recursive: true })
     const log = fs.openSync(LOG_FILE, 'a')
     child = spawn(plan.command, plan.args, { stdio: ['ignore', plan.screens ? log : 'pipe', log], windowsHide: true })
     fs.closeSync(log)
-    const announce = (screens) => writeState({ recorder: child.pid, backend: plan.backend, screens })
-    announce(plan.screens)
+    const state = { recorder: child.pid, backend: plan.backend }
+    writeState(state)
+    const announce = (screens) => {
+      startup = setInterval(() => {
+        if (!screens.every((i) => freshSegments(cfg, i).length)) return
+        clearInterval(startup)
+        if (readJson(PID_FILE)?.supervisor !== process.pid) return shutdown(1)
+        writeJson(CONFIG_FILE, cfg)
+        pending = null
+        writeState({ ...state, screens })
+        if (dir !== previous) fs.rmSync(previous, { recursive: true, force: true })
+      }, 200)
+    }
+    if (plan.screens) announce(plan.screens)
     if (child.stdout) {
       const lines = createInterface({ input: child.stdout })
       lines.once('line', (line) => {
@@ -261,14 +286,16 @@ function run() {
     })
     child.on('close', (code) => {
       clearInterval(timer)
+      clearInterval(startup)
       child = null
       // Never reopen the Wayland picker when the user stops sharing.
       if (plan.backend === 'pipewire' || (!plan.screens && code !== 75)) return shutdown(code || 0)
-      if (plan.screens && !changed && !plan.screens.every((i) => freshSegments(cfg, i).length)) {
+      if (plan.screens && !changed && pending) {
         // On hybrid GPUs DXGI may see only some outputs. Don't silently
         // substitute the entire desktop for an explicitly requested display.
-        if (process.platform === 'win32' && backend === 'auto' && cfg.screen === 'all' && plan.backend !== 'gdigrab') {
-          return launch('ffmpeg')
+        if (cfg.screen === 'all') {
+          if (plan.backend === 'gfxcapture') return launch(backend, true)
+          if (plan.backend === 'ddagrab' && backend === 'auto') return launch('ffmpeg')
         }
         return shutdown(1)
       }
@@ -378,6 +405,7 @@ function frames(args) {
   needFfmpeg()
   const seconds = num(args.last, 60, 'last')
   const every = num(args.every, 2, 'every')
+  if (every < 0.001) die('--every must be at least 0.001 seconds')
   const screens = pickScreens(args)
   const dir = path.resolve(typeof args.out === 'string' ? args.out : path.join(HOME, 'frames', stamp()))
   fs.mkdirSync(dir, { recursive: true })
@@ -389,8 +417,9 @@ function frames(args) {
     if (result.status !== 0) die(`could not save images\n${result.stderr}`)
     const raw = fs.readdirSync(dir).filter((name) => name.startsWith('raw-')).sort()
     raw.forEach((name, index) => {
-      const ago = Math.max(0, Math.round(length - index * every))
-      const target = path.join(dir, `ago-${String(ago).padStart(3, '0')}s${tag}.jpg`)
+      const ago = Math.max(0, length - index * every)
+      const label = every < 1 ? ago.toFixed(3).padStart(7, '0') : String(Math.round(ago)).padStart(3, '0')
+      const target = path.join(dir, `ago-${label}s${tag}.jpg`)
       fs.renameSync(path.join(dir, name), target)
       console.log(target)
     })
@@ -398,6 +427,7 @@ function frames(args) {
 }
 
 function install() {
+  if (process.platform === 'win32') die('Windows does not support automatic login capture. Use trail start.')
   if (process.platform === 'linux' && isWayland()) die('Wayland requires you to select displays. Use trail start after login.')
   needFfmpeg()
   fs.mkdirSync(HOME, { recursive: true })
@@ -456,7 +486,7 @@ const [command, ...rest] = process.argv.slice(2)
 const args = parseArgs(rest)
 switch (command) {
   case 'start': start(args); break
-  case 'run': run(); break
+  case 'run': run(rest.length ? JSON.parse(rest[0]) : undefined); break
   case 'stop': console.log(stop() ? 'stopped' : 'not recording'); break
   case 'status': status(); break
   case 'clip': clip(args); break
@@ -464,10 +494,12 @@ switch (command) {
   case 'install': install(); break
   case 'uninstall': uninstall(); break
   case 'wipe':
+    if (process.platform === 'win32' && runningPids()) die('Run trail stop before wiping on Windows.')
     for (const name of ['clips', 'frames']) fs.rmSync(path.join(HOME, name), { recursive: true, force: true })
-    if (fs.existsSync(SEG_DIR)) {
-      for (const screen of fs.readdirSync(SEG_DIR)) {
-        for (const name of fs.readdirSync(path.join(SEG_DIR, screen))) fs.rmSync(path.join(SEG_DIR, screen, name), { force: true })
+    for (const dir of [segmentDir({}), segmentDir({ alternate: true })]) {
+      if (!fs.existsSync(dir)) continue
+      for (const screen of fs.readdirSync(dir)) {
+        for (const name of fs.readdirSync(path.join(dir, screen))) fs.rmSync(path.join(dir, screen, name), { force: true })
       }
     }
     console.log(runningPids() ? 'wiped (still recording)' : 'wiped')
