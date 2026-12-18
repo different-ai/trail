@@ -9,6 +9,9 @@ segments/
 clips/
 frames/
 *.ts
+*.h264
+*.part
+__pycache__/
 *.mp4
 *.mov
 *.jpg

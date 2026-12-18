@@ -1,20 +1,20 @@
 #!/usr/bin/env node
 // trail: an always-on screen recorder that only keeps the last few minutes.
-// One file, no dependencies besides ffmpeg. Nothing ever leaves the machine.
 import { spawn, spawnSync } from 'node:child_process'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { createInterface } from 'node:readline'
+import { capturePlan, isWayland, SEG_SECONDS } from './capture.mjs'
 
-const HOME = process.env.TRAIL_HOME || path.join(os.homedir(), '.trail')
+const HOME = path.resolve(process.env.TRAIL_HOME || path.join(os.homedir(), '.trail'))
 const SEG_DIR = path.join(HOME, 'segments')
 const PID_FILE = path.join(HOME, 'pid.json')
 const CONFIG_FILE = path.join(HOME, 'config.json')
-const LOG_FILE = path.join(HOME, 'ffmpeg.log')
+const LOG_FILE = path.join(HOME, 'capture.log')
 const SELF = fileURLToPath(import.meta.url)
-const SEG_SECONDS = 10
-const DEFAULTS = { minutes: 5, fps: 5, width: 1920, screen: 'all' }
+const DEFAULTS = { minutes: 5, fps: 5, width: 1920, screen: 'all', backend: 'auto' }
 const LABEL = 'dev.trail.recorder'
 
 const HELP = `trail - keeps the last few minutes of your screens, on your machine only
@@ -22,6 +22,9 @@ const HELP = `trail - keeps the last few minutes of your screens, on your machin
   trail start [--minutes 5] [--fps 5] [--width 1920] [--screen all]
                            start recording in the background. Every screen is
                            recorded; --screen 0 records only the first one
+              [--backend auto|native|ffmpeg]
+                           prefer native capture, require it, or use compatibility
+                           capture. On Wayland select displays in the system picker.
   trail stop               stop recording
   trail status             is it running, and how much is buffered (JSON)
   trail clip   [--last 120] [--screen 0] [-o file.mp4]
@@ -60,7 +63,7 @@ function die(msg) {
 function num(value, fallback, name) {
   if (value === undefined) return fallback
   const n = Number(value)
-  if (!Number.isFinite(n) || n <= 0) die(`--${name} needs a positive number`)
+  if (value === true || !Number.isFinite(n) || n <= 0) die(`--${name} needs a positive number`)
   return n
 }
 
@@ -93,50 +96,17 @@ function needFfmpeg() {
   }
 }
 
-// How many separate screens can be recorded. Linux and Windows capture the
-// whole desktop, every monitor included, as one picture.
-function screenCount() {
-  if (process.platform !== 'darwin') return 1
-  const list = spawnSync('ffmpeg', ['-hide_banner', '-f', 'avfoundation', '-list_devices', 'true', '-i', ''], { encoding: 'utf8' }).stderr
-  return [...list.matchAll(/\] Capture screen \d+/g)].length
-}
-
-// The screens this config asks for: every one, or just the one named.
-function wantedScreens(config) {
-  const count = screenCount()
-  if (config.screen === 'all') return Array.from({ length: count }, (_, index) => index)
-  if (!Number.isInteger(config.screen) || config.screen < 0 || config.screen >= count) die(`screen ${config.screen} not found (${count} available, numbered from 0)`)
-  return [config.screen]
-}
-
-function captureInput(config, screen) {
-  if (process.platform === 'darwin') return ['-f', 'avfoundation', '-capture_cursor', '1', '-framerate', String(config.fps), '-i', `Capture screen ${screen}:none`]
-  if (process.platform === 'win32') return ['-f', 'gdigrab', '-framerate', String(config.fps), '-i', 'desktop']
-  if (!process.env.DISPLAY) die('no X display found (Wayland is not supported yet)')
-  return ['-f', 'x11grab', '-framerate', String(config.fps), '-i', process.env.DISPLAY]
+function validate(cfg) {
+  if (!['auto', 'native', 'ffmpeg'].includes(cfg.backend)) die('--backend must be auto, native or ffmpeg')
+  if (!Number.isInteger(cfg.fps) || cfg.fps < 1 || cfg.fps > 120) die('--fps must be an integer from 1 to 120')
+  if (!Number.isInteger(cfg.width) || cfg.width < 2 || cfg.width > 16384) die('--width must be an integer from 2 to 16384')
+  if (cfg.screen !== 'all' && (!Number.isInteger(cfg.screen) || cfg.screen < 0)) die('--screen must be all or a zero-based display number')
+  if (!Number.isFinite(cfg.minutes) || cfg.minutes <= 0 || cfg.minutes > 1440) die('--minutes must be positive and at most 1440')
+  cfg.width -= cfg.width % 2
 }
 
 function screenDir(screen) {
   return path.join(SEG_DIR, `screen-${screen}`)
-}
-
-// One ffmpeg for every screen: macOS stalls when two processes capture at once.
-function ffmpegArgs(config, screens) {
-  const args = ['-hide_banner', '-loglevel', 'warning', '-nostdin']
-  for (const screen of screens) args.push(...captureInput(config, screen))
-  screens.forEach((screen, input) => {
-    args.push(
-      '-map', `${input}:v`,
-      '-vf', `fps=${config.fps},scale='min(${config.width},iw)':-2`,
-      '-c:v', 'libx264', '-preset', 'ultrafast', '-crf', '30', '-pix_fmt', 'yuv420p',
-      '-g', String(config.fps * 2),
-      '-f', 'segment', '-segment_time', String(SEG_SECONDS),
-      '-segment_wrap', String(Math.ceil((config.minutes * 60) / SEG_SECONDS) + 1),
-      '-segment_format', 'mpegts', '-segment_format_options', 'flush_packets=1',
-      path.join(screenDir(screen), 'seg-%04d.ts'),
-    )
-  })
-  return args
 }
 
 // Segments are a ring, so order them by when they were last written.
@@ -146,13 +116,13 @@ function freshSegments(config, screen) {
   const oldest = Date.now() - (config.minutes * 60 + 2 * SEG_SECONDS) * 1000
   return fs
     .readdirSync(dir)
-    .filter((name) => name.endsWith('.ts'))
+    .filter((name) => /^seg-\d+\.(ts|h264)$/.test(name))
     .map((name) => {
       const file = path.join(dir, name)
-      const stat = fs.statSync(file)
-      return { file, mtime: stat.mtimeMs, size: stat.size }
+      const stat = fs.statSync(file, { throwIfNoEntry: false })
+      return stat && { file, mtime: stat.mtimeMs, size: stat.size }
     })
-    .filter((seg) => seg.mtime >= oldest && seg.size > 0)
+    .filter((seg) => seg && seg.mtime >= oldest && seg.size > 0)
     .sort((a, b) => a.mtime - b.mtime)
 }
 
@@ -175,87 +145,148 @@ function config() {
 // ---- commands ----
 
 function start(args) {
-  needFfmpeg()
   if (runningPids()) return console.log('already recording. To change settings: trail stop, then trail start again')
+  if (args.screen === true) die('--screen needs a display number or all')
   const next = {
     minutes: num(args.minutes, DEFAULTS.minutes, 'minutes'),
     fps: num(args.fps, DEFAULTS.fps, 'fps'),
     width: num(args.width, DEFAULTS.width, 'width'),
     screen: args.screen === undefined || args.screen === 'all' ? 'all' : Number(args.screen),
+    backend: args.backend ?? DEFAULTS.backend,
   }
-  wantedScreens(next)
-  fs.mkdirSync(HOME, { recursive: true })
+  validate(next)
+  needFfmpeg()
+  fs.mkdirSync(HOME, { recursive: true, mode: 0o700 })
+  if (process.platform === 'linux' && isWayland()) {
+    if (next.backend === 'ffmpeg') die('Wayland requires portal capture. Use --backend native.')
+    console.error('Select the displays to record in the system screen-sharing dialog.')
+  }
   fs.writeFileSync(CONFIG_FILE, JSON.stringify(next, null, 2))
-  const child = spawn(process.execPath, [SELF, 'run'], { detached: true, stdio: 'ignore', windowsHide: true })
+  fs.writeFileSync(LOG_FILE, '')
+  const log = fs.openSync(LOG_FILE, 'a')
+  const child = spawn(process.execPath, [SELF, 'run'], { detached: true, stdio: ['ignore', log, log], windowsHide: true })
+  fs.closeSync(log)
   child.unref()
-  confirmRecording(next, 'recording')
+  confirmRecording(next, 'recording', child.pid)
 }
 
 // Only say it is recording once frames from every screen have landed on disk.
-function confirmRecording(cfg, message) {
-  const wanted = wantedScreens(cfg)
-  const deadline = Date.now() + 20000
+function confirmRecording(cfg, message, expectedPid) {
+  const deadline = Date.now() + (process.platform === 'linux' && isWayland() ? 120000 : 100000)
+  const cancel = () => {
+    if (expectedPid && runningPids()?.supervisor === expectedPid) stop()
+    process.exit(130)
+  }
+  process.once('SIGINT', cancel)
   const poll = setInterval(() => {
-    const missing = wanted.filter((screen) => freshSegments(cfg, screen).length === 0)
-    if (missing.length === 0) {
+    const state = runningPids()
+    const wanted = state?.screens
+    if (wanted?.length && (!expectedPid || state.supervisor === expectedPid) && alive(state.recorder)
+        && wanted.every((screen) => freshSegments(cfg, screen).length)) {
       clearInterval(poll)
-      console.log(`${message}: ${wanted.length === 1 ? '1 screen' : `${wanted.length} screens`}, keeping the last ${cfg.minutes} min`)
-    } else if (Date.now() > deadline) {
+      process.removeListener('SIGINT', cancel)
+      if (cfg.backend === 'auto' && ['gdigrab', 'avfoundation', 'x11grab'].includes(state.backend)) {
+        console.error(`Using compatibility capture. See ${LOG_FILE} for details.`)
+      }
+      console.log(`${message}: ${wanted.length === 1 ? '1 screen' : `${wanted.length} screens`}, keeping the last ${cfg.minutes} min (${state.backend})`)
+    } else if ((expectedPid && !alive(expectedPid)) || Date.now() > deadline) {
       clearInterval(poll)
-      const log = fs.existsSync(LOG_FILE) ? fs.readFileSync(LOG_FILE, 'utf8').trim() : ''
-      const hint = process.platform === 'darwin' ? '\nOn macOS, allow screen recording under System Settings > Privacy & Security > Screen & System Audio Recording, then try again.' : ''
-      console.error(`trail: nothing has been recorded yet from screen ${missing.join(', ')}.${hint}${log ? `\n${log}` : ''}`)
-      process.exit(1)
+      if (expectedPid && state?.supervisor === expectedPid) stop()
+      const log = fs.existsSync(LOG_FILE) ? fs.readFileSync(LOG_FILE, 'utf8').trim().slice(-2000) : ''
+      const hint = process.platform === 'darwin' && !log.includes('not found') ? '\nCheck Screen Recording permission. For compatibility capture use trail start --backend ffmpeg.' : ''
+      die(`could not start recording.${log ? `\n${log}` : ''}${hint}`)
     }
-  }, 500)
+  }, 300)
 }
 
-// Foreground loop: keeps ffmpeg alive (it exits on sleep, display changes...)
-// and restarts it when a screen is plugged in or removed.
+// A single recorder owns all displays. Helpers announce their selected
+// screens after permission is granted; exit 75 requests rediscovery.
 function run() {
-  needFfmpeg()
   const cfg = config()
-  fs.rmSync(SEG_DIR, { recursive: true, force: true })
-  fs.mkdirSync(SEG_DIR, { recursive: true })
-  let child = null
-  let recording = ''
-  let stopping = false
-  const wanted = () => {
-    const count = screenCount()
-    if (cfg.screen === 'all') return Array.from({ length: count }, (_, index) => index)
-    return cfg.screen < count ? [cfg.screen] : []
+  validate(cfg)
+  if (runningPids()) die('already recording')
+  fs.mkdirSync(HOME, { recursive: true, mode: 0o700 })
+  let child
+  let timer
+  const writeState = (state) => {
+    const tmp = `${PID_FILE}.${process.pid}`
+    fs.writeFileSync(tmp, JSON.stringify({ supervisor: process.pid, ...state }))
+    fs.renameSync(tmp, PID_FILE)
   }
-  const launch = () => {
-    if (stopping) return
-    const screens = wanted()
-    if (screens.length === 0) return setTimeout(launch, 10000)
-    for (const screen of screens) fs.mkdirSync(screenDir(screen), { recursive: true })
-    const log = fs.openSync(LOG_FILE, 'w')
-    child = spawn('ffmpeg', ffmpegArgs(cfg, screens), { stdio: ['ignore', log, log], windowsHide: true })
-    fs.closeSync(log)
-    recording = screens.join()
-    fs.writeFileSync(PID_FILE, JSON.stringify({ supervisor: process.pid, ffmpeg: child.pid }))
-    child.on('exit', () => setTimeout(launch, 3000))
-  }
-  const shutdown = () => {
-    stopping = true
+  const shutdown = (code = 0) => {
     child?.kill('SIGKILL')
-    fs.rmSync(PID_FILE, { force: true })
-    process.exit(0)
+    if (readJson(PID_FILE)?.supervisor === process.pid) fs.rmSync(PID_FILE, { force: true })
+    process.exit(code)
   }
-  process.on('SIGTERM', shutdown)
-  process.on('SIGINT', shutdown)
+  const launch = (backend = cfg.backend) => {
+    writeState({})
+    let plan
+    try {
+      plan = capturePlan({ ...cfg, backend }, HOME, SEG_DIR)
+    } catch (error) {
+      console.error(error.message)
+      return shutdown(1)
+    }
+    fs.rmSync(SEG_DIR, { recursive: true, force: true })
+    fs.mkdirSync(SEG_DIR, { recursive: true, mode: 0o700 })
+    for (const screen of plan.screens || []) fs.mkdirSync(screenDir(screen), { recursive: true })
+    const log = fs.openSync(LOG_FILE, 'a')
+    child = spawn(plan.command, plan.args, { stdio: ['ignore', plan.screens ? log : 'pipe', log], windowsHide: true })
+    fs.closeSync(log)
+    const announce = (screens) => writeState({ recorder: child.pid, backend: plan.backend, screens })
+    announce(plan.screens)
+    if (child.stdout) {
+      const lines = createInterface({ input: child.stdout })
+      lines.once('line', (line) => {
+        try {
+          const screens = JSON.parse(line)
+          if (Array.isArray(screens) && screens.length && screens.every(Number.isInteger)) return announce(screens)
+        } catch {}
+        console.error('Invalid capture response')
+        shutdown(1)
+      })
+    }
+    let changed = false
+    if (plan.changed) {
+      timer = setInterval(() => {
+        try {
+          changed = plan.changed()
+          if (changed) child.kill('SIGKILL')
+        } catch {}
+      }, 30000)
+    }
+    child.on('error', (error) => {
+      console.error(error.message)
+      shutdown(1)
+    })
+    child.on('close', (code) => {
+      clearInterval(timer)
+      child = null
+      // Never reopen the Wayland picker when the user stops sharing.
+      if (plan.backend === 'pipewire' || (!plan.screens && code !== 75)) return shutdown(code || 0)
+      if (plan.screens && !changed && !plan.screens.every((i) => freshSegments(cfg, i).length)) {
+        // On hybrid GPUs DXGI may see only some outputs. Don't silently
+        // substitute the entire desktop for an explicitly requested display.
+        if (process.platform === 'win32' && backend === 'auto' && cfg.screen === 'all' && plan.backend !== 'gdigrab') {
+          return launch('ffmpeg')
+        }
+        return shutdown(1)
+      }
+      writeState({})
+      setTimeout(launch, 3000)
+    })
+  }
+  process.on('SIGTERM', () => shutdown())
+  process.on('SIGINT', () => shutdown())
   launch()
-  setInterval(() => {
-    if (wanted().join() !== recording) child?.kill('SIGKILL')
-  }, 30000)
 }
 
 function stop() {
-  const pids = readJson(PID_FILE)
+  const pids = runningPids()
   if (!pids) return false
-  // ffmpeg can hang on a capture that never delivers frames, so do not ask nicely.
-  for (const [pid, signal] of [[pids.supervisor, 'SIGTERM'], ...[pids.ffmpeg].flat().map((pid) => [pid, 'SIGKILL'])]) {
+  // Also handle supervisors started by v0.1.0.
+  for (const [pid, signal] of [[pids.supervisor, 'SIGTERM'], ...[pids.recorder ?? pids.ffmpeg].flat().map((pid) => [pid, 'SIGKILL'])]) {
+    if (!pid) continue
     try {
       process.kill(pid, signal)
     } catch {}
@@ -274,7 +305,10 @@ function status() {
       megabytes: Math.round(segs.reduce((sum, seg) => sum + seg.size, 0) / 1e5) / 10,
     }
   })
-  console.log(JSON.stringify({ recording: Boolean(runningPids()), keepsMinutes: cfg.minutes, screens, folder: HOME }, null, 2))
+  const pids = runningPids()
+  const backend = pids?.backend ?? (pids?.ffmpeg ? 'ffmpeg' : null)
+  const recording = alive(pids?.recorder ?? pids?.ffmpeg) && Boolean(pids?.ffmpeg || pids?.screens?.length)
+  console.log(JSON.stringify({ recording, backend, keepsMinutes: cfg.minutes, screens, folder: HOME }, null, 2))
 }
 
 function stamp() {
@@ -293,20 +327,33 @@ function pickScreens(args) {
 
 // Joins one screen's newest segments and trims to the last N seconds.
 function makeClip(seconds, out, screen) {
-  const segs = freshSegments(config(), screen).slice(-(Math.ceil(seconds / SEG_SECONDS) + 1))
+  const cfg = config()
+  seconds = Math.min(seconds, cfg.minutes * 60)
+  const segs = freshSegments(cfg, screen).slice(-(Math.ceil(seconds / SEG_SECONDS) + 1))
+  if (!segs.length) die(`no footage from screen ${screen}`)
   fs.mkdirSync(path.dirname(out), { recursive: true })
   const list = path.join(HOME, `concat-${process.pid}.txt`)
-  fs.writeFileSync(list, segs.map((seg) => `file '${seg.file.replace(/'/g, "'\\''")}'`).join('\n'))
-  const joined = path.join(HOME, `joined-${process.pid}.ts`)
+  const paths = segs.map((seg) => path.relative(HOME, seg.file).split(path.sep).join('/'))
+  fs.writeFileSync(list, paths.map((file) => `file '${file}'`).join('\n'))
+  // An indexed intermediate lets a one-second export seek to a preceding
+  // keyframe. Seeking directly in transport streams can yield an empty MP4.
+  const joined = path.join(HOME, `joined-${process.pid}.mp4`)
+  let failure
   try {
-    let result = spawnSync('ffmpeg', ['-hide_banner', '-loglevel', 'error', '-y', '-f', 'concat', '-safe', '0', '-i', list, '-c', 'copy', joined], { encoding: 'utf8' })
-    if (result.status !== 0) die(`could not read the recording\n${result.stderr}`)
+    // Raw access units have no timestamps. Restore the recorder's fixed
+    // clock before seeking; leave older MPEG-TS timestamps intact.
+    const timing = segs[0].file.endsWith('.h264') ? ['-bsf:v', `setts=ts=N/(${cfg.fps}*TB):duration=1/(${cfg.fps}*TB)`] : []
+    let result = spawnSync('ffmpeg', ['-hide_banner', '-loglevel', 'error', '-y', '-f', 'concat', '-i', list, '-c', 'copy', ...timing, joined], { encoding: 'utf8' })
+    if (result.status !== 0) throw new Error(`could not read the recording\n${result.stderr}`)
     result = spawnSync('ffmpeg', ['-hide_banner', '-loglevel', 'error', '-y', '-sseof', `-${seconds}`, '-i', joined, '-c', 'copy', '-movflags', '+faststart', out], { encoding: 'utf8' })
-    if (result.status !== 0) die(`could not save the clip\n${result.stderr}`)
+    if (result.status !== 0) throw new Error(`could not save the clip\n${result.stderr}`)
+  } catch (error) {
+    failure = error
   } finally {
     fs.rmSync(list, { force: true })
     fs.rmSync(joined, { force: true })
   }
+  if (failure) die(failure.message)
   return out
 }
 
@@ -351,6 +398,7 @@ function frames(args) {
 }
 
 function install() {
+  if (process.platform === 'linux' && isWayland()) die('Wayland requires you to select displays. Use trail start after login.')
   needFfmpeg()
   fs.mkdirSync(HOME, { recursive: true })
   if (!fs.existsSync(CONFIG_FILE)) fs.writeFileSync(CONFIG_FILE, JSON.stringify(DEFAULTS, null, 2))
