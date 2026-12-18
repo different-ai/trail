@@ -1,0 +1,37 @@
+name: Capture checks
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name != github.repository
+    runs-on: windows-2025
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+      - name: Install FFmpeg with Windows capture filters
+        shell: pwsh
+        run: |
+          $zip = Join-Path $env:RUNNER_TEMP ffmpeg.zip
+          Invoke-WebRequest https://github.com/GyanD/codexffmpeg/releases/download/9.1/ffmpeg-9.1-essentials_build.zip -OutFile $zip
+          if ((Get-FileHash $zip).Hash -ne 'b9bbbb3acece000cbeec994f856649354e52c773807841e78908374b24d658fd') {
+            throw 'Unexpected FFmpeg download'
+          }
+          $out = Join-Path $env:RUNNER_TEMP ffmpeg
+          Expand-Archive $zip $out
+          (Get-ChildItem $out -Recurse -Filter ffmpeg.exe).DirectoryName >> $env:GITHUB_PATH
+      - name: Check Windows capture and exports
+        run: node scripts/windows-smoke.mjs
+      - name: Check synthetic clips and monitor routing
+        if: always()
+        run: npm run check
