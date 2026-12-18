@@ -6,7 +6,8 @@ Trail keeps the last five minutes of your screen in a local rolling buffer.
 When you hit a bug, save what just happened as a video or ask your agent to
 look at the frames.
 
-> “Check Trail. I clicked once and got two items. Find the bug.”
+> “Check Trail. And fix the bug I just saw”
+
 
 [![A clock runs backward as two mandarins jump out of a shopping basket](docs/rewind.webp)](https://github.com/different-ai/trail/releases/download/v0.1.0/trail-demo.mp4)
 
